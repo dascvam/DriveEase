@@ -2,11 +2,11 @@ const express = require("express"),
   session = require("express-session"),
   bcrypt = require("bcryptjs"),
   multer = require("multer"),
-  fs = require("fs"),
+  mongoose = require("mongoose"),
   path = require("path");
-const app = express(),
-  DB = path.join(__dirname, "data.json");
-app.use(express.json());
+
+const app = express();
+app.use(express.json({ limit: "10mb" }));
 app.use(
   session({
     secret: "driveease-college-secret",
@@ -16,16 +16,9 @@ app.use(
 );
 app.use(express.static(path.join(__dirname, "public")));
 
-const uploadDir = path.join(__dirname, "public", "uploads");
-if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+// Store uploaded images in memory so we can save them permanently in MongoDB
 const vehicleUpload = multer({
-  storage: multer.diskStorage({
-    destination: uploadDir,
-    filename: (q, file, done) => {
-      const ext = path.extname(file.originalname).toLowerCase();
-      done(null, `vehicle-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
-    },
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (q, file, done) => {
     if (["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.mimetype))
@@ -33,50 +26,68 @@ const vehicleUpload = multer({
     else done(new Error("Please upload a JPG, PNG, WebP, or GIF image"));
   },
 });
-const removeVehicleImage = (image) => {
-  if (!image || !image.startsWith("/uploads/")) return;
-  const file = path.join(uploadDir, path.basename(image));
-  if (fs.existsSync(file)) fs.unlinkSync(file);
-};
+const removeVehicleImage = () => {}; // No local files to delete anymore
 
-// ---------- tiny JSON "database" ----------
+// ---------- MongoDB "database" ----------
+const StoreSchema = new mongoose.Schema({
+  _id: { type: String, default: "driveease_main" },
+  data: { type: mongoose.Schema.Types.Mixed, required: true },
+});
+const Store = mongoose.model("Store", StoreSchema);
+
 let db;
-function save() {
-  fs.writeFileSync(DB, JSON.stringify(db, null, 2));
+async function save() {
+  try {
+    await Store.findByIdAndUpdate(
+      "driveease_main",
+      { data: db },
+      { upsert: true, new: true }
+    );
+  } catch (err) {
+    console.error("MongoDB save error:", err);
+  }
 }
-if (fs.existsSync(DB)) db = JSON.parse(fs.readFileSync(DB));
-else {
-  const c = (name, category, rate, plate) => ({
-    name,
-    category,
-    rate,
-    plate,
-    status: "Available",
-  });
-  db = {
-    seq: 100,
-    users: [
-      {
-        id: 1,
-        name: "Admin",
-        email: "admin@driveease.com",
-        pass: bcrypt.hashSync("admin123", 8),
-        role: "admin",
-      },
-    ],
-    vehicles: [
-      c("Hyundai Creta", "SUV", 3200, "PB 08 AB 1234"),
-      c("Maruti Swift", "Hatchback", 1800, "PB 08 CD 5678"),
-      c("Toyota Innova", "MPV", 4500, "PB 10 EF 9012"),
-      c("Honda City", "Sedan", 2800, "PB 10 GH 3456"),
-      c("Tata Nexon EV", "Electric", 3500, "PB 11 JK 7890"),
-      c("Mahindra Thar", "SUV", 4000, "PB 11 LM 2468"),
-    ].map((v, i) => ({ id: i + 1, ...v })),
-    reservations: [],
-    damage: [],
-  };
-  save();
+
+async function initDB() {
+  await mongoose.connect(process.env.MONGO_URI);
+  console.log("Connected to MongoDB Atlas!");
+  const existing = await Store.findById("driveease_main");
+  if (existing && existing.data) {
+    db = existing.data;
+  } else {
+    const c = (name, category, rate, plate) => ({
+      name,
+      category,
+      rate,
+      plate,
+      status: "Available",
+    });
+    db = {
+      seq: 100,
+      users: [
+        {
+          id: 1,
+          name: "Admin",
+          email: "admin@driveease.com",
+          pass: bcrypt.hashSync("admin123", 8),
+          role: "admin",
+        },
+      ],
+      vehicles: [
+        c("Hyundai Creta", "SUV", 3200, "PB 08 AB 1234"),
+        c("Maruti Swift", "Hatchback", 1800, "PB 08 CD 5678"),
+        c("Toyota Innova", "MPV", 4500, "PB 10 EF 9012"),
+        c("Honda City", "Sedan", 2800, "PB 10 GH 3456"),
+        c("Tata Nexon EV", "Electric", 3500, "PB 11 JK 7890"),
+        c("Mahindra Thar", "SUV", 4000, "PB 11 LM 2468"),
+      ].map((v, i) => ({ id: i + 1, ...v })),
+      reservations: [],
+      damage: [],
+    };
+    await save();
+  }
 }
+
 
 // ---------- helpers ----------
 const id = () => ++db.seq,
@@ -206,34 +217,36 @@ const vdata = (b, image) => ({
 app.post("/api/vehicles", auth, admin, vehicleUpload.single("image"), (q, s) => {
   const e = vcheck(q.body);
   if (has(e)) {
-    if (q.file) removeVehicleImage("/uploads/" + q.file.filename);
     return bad(s, e);
   }
-  const image = q.file ? "/uploads/" + q.file.filename : "";
+  const image = q.file
+    ? `data:${q.file.mimetype};base64,${q.file.buffer.toString("base64")}`
+    : "";
   const v = { id: id(), ...vdata(q.body, image), image };
   db.vehicles.push(v);
   save();
   s.json(v);
 });
+
 app.put("/api/vehicles/:id", auth, admin, vehicleUpload.single("image"), (q, s) => {
   const v = db.vehicles.find((x) => x.id === +q.params.id),
     e = vcheck(q.body);
   if (!v) {
-    if (q.file) removeVehicleImage("/uploads/" + q.file.filename);
     return err(s, "Vehicle not found", 404);
   }
   if (has(e)) {
-    if (q.file) removeVehicleImage("/uploads/" + q.file.filename);
     return bad(s, e);
   }
   const oldImage = v.image || "";
-  const image = q.file ? "/uploads/" + q.file.filename : oldImage;
+  const image = q.file
+    ? `data:${q.file.mimetype};base64,${q.file.buffer.toString("base64")}`
+    : oldImage;
   Object.assign(v, vdata(q.body, image));
   v.image = image;
-  if (q.file && oldImage) removeVehicleImage(oldImage);
   save();
   s.json(v);
 });
+
 app.delete("/api/vehicles/:id", auth, admin, (q, s) => {
   if (
     db.reservations.some(
@@ -417,7 +430,11 @@ app.use((e, q, s, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-
-app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on port ${PORT}`);
-});
+initDB()
+  .then(() => {
+    app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+  })
+  .catch((err) => {
+    console.error("Failed to connect to MongoDB:", err);
+    process.exit(1);
+  });
